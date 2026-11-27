@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+#
+# Move FTP uploads (camera recordings) older than 10 minutes from ~/ftp to the
+# external drive, keeping the YYYY/MM/DD folder layout, to free local disk.
+# Recordings on the drive older than 90 days are deleted.
+#
+# Usage: ftp-archive [-n]   (-n: dry run, only print what would be done)
+
+set -euo pipefail
+
+SRC="$HOME/ftp"
+VOLUME="/Volumes/5TB"
+DEST="$VOLUME/ftp"
+RETENTION_DAYS=90
+DRY_RUN=false
+
+[[ "${1:-}" == "-n" ]] && DRY_RUN=true
+
+log () {
+  echo "$(date +'%Y-%m-%d %H:%M:%S') $*"
+}
+
+# Drop folders left empty (Finder's .DS_Store doesn't count as content).
+remove_empty_dirs () {
+  find "$1" -mindepth 1 -depth -type d | while IFS= read -r dir; do
+    if [[ -z "$(find "$dir" -mindepth 1 ! -name .DS_Store -print -quit)" ]]; then
+      rm -f "$dir/.DS_Store"
+      rmdir "$dir"
+    fi
+  done
+}
+
+# If the drive is unplugged, /Volumes/5TB can linger as a plain folder on the
+# internal disk, so check it is really a mount point before writing to it.
+if [[ "$(df -P "$VOLUME" 2>/dev/null | awk 'NR==2 {print $6}')" != "$VOLUME" ]]; then
+  log "$VOLUME is not mounted, skipping"
+  exit 1
+fi
+
+moved=0
+skipped=0
+deleted=0
+
+# -mmin +10: last modified more than 10 minutes ago, so uploads in progress stay
+while IFS= read -r -d '' file; do
+  relative="${file#"$SRC"/}"
+  target="$DEST/$relative"
+
+  if [[ -e "$target" ]]; then
+    log "exists, skipping: $relative"
+    skipped=$((skipped + 1))
+    continue
+  fi
+
+  if $DRY_RUN; then
+    log "would move: $relative"
+  else
+    mkdir -p "$(dirname "$target")"
+    mv "$file" "$target"
+  fi
+  moved=$((moved + 1))
+done < <(find "$SRC" -type f -mmin +10 ! -name .DS_Store -print0)
+
+# mv keeps the modification time, so age counts from when it was recorded
+while IFS= read -r -d '' file; do
+  if $DRY_RUN; then
+    log "would delete: ${file#"$DEST"/}"
+  else
+    rm "$file"
+  fi
+  deleted=$((deleted + 1))
+done < <(find "$DEST" -type f -mtime +"$RETENTION_DAYS" ! -name .DS_Store -print0)
+
+if ! $DRY_RUN; then
+  remove_empty_dirs "$SRC"
+  remove_empty_dirs "$DEST"
+fi
+
+if $DRY_RUN; then
+  log "would move $moved file(s), skipped $skipped, would delete $deleted older than $RETENTION_DAYS days"
+else
+  log "moved $moved file(s), skipped $skipped, deleted $deleted older than $RETENTION_DAYS days"
+fi

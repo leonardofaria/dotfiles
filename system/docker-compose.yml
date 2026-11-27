@@ -24,25 +24,25 @@ services:
     # Run docker-compose run --rm plextraktsync
     # to create the config needed and authorize Plex / Trakt
 
-  # ftpd-server:
-  #   image: stilliard/pure-ftpd:hardened
-  #   container_name: ftpd-server
-  #   ports:
-  #     - 21:21
-  #     - 20:20
-  #     - 30000-30009:30000-30009
-  #   environment:
-  #     # export LOCAL_IP=$(ipconfig getifaddr en0)
-  #     # export FTP_USER="myuser"
-  #     # export FTP_PASS="mypassword"
-  #     PUBLICHOST: $LOCAL_IP
-  #     FTP_USER_NAME: $FTP_USER
-  #     FTP_USER_PASS: $FTP_PASS
-  #     FTP_USER_HOME: /home/ftpuser
-  #     ADDED_FLAGS: -d -d
-  #   restart: on-failure
-  #   volumes:
-  #     - ~/ftp:/home/ftpuser
+  ftpd-server:
+    image: stilliard/pure-ftpd:hardened
+    container_name: ftpd-server
+    ports:
+      - 21:21
+      - 20:20
+      - 30000-30009:30000-30009
+    environment:
+      # export LOCAL_IP=$(ipconfig getifaddr en0)
+      # export FTP_USER="myuser"
+      # export FTP_PASS="mypassword"
+      PUBLICHOST: $LOCAL_IP
+      FTP_USER_NAME: $FTP_USER
+      FTP_USER_PASS: $FTP_PASS
+      FTP_USER_HOME: /home/ftpuser
+      ADDED_FLAGS: -d -d
+    restart: on-failure
+    volumes:
+      - ~/ftp:/home/ftpuser
 
   # Hermes Agent + Web UI. The web UI image bundles the Hermes runtime and
   # starts every profile's gateway itself, so it is the only long-running

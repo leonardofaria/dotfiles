@@ -1,20 +1,20 @@
 # version: "3.7"
 services:
-  # jellyfin:
-  #   image: jellyfin/jellyfin:latest
-  #   container_name: jellyfin
-  #   ports:
-  #     - 8096:8096
-  #   restart: unless-stopped
-  #   volumes:
-  #     # Config and cache on host
-  #     - ~/.dotfiles/docker_config_files/jellyfin/config:/config
-  #     - ~/.dotfiles/docker_config_files/jellyfin/cache:/cache
-  #     # Media libraries (add/change as needed)
-  #     - /Volumes/5TB/Movies:/media/movies
-  #     - "/Volumes/5TB/TV Shows:/media/tv"
-  #   environment:
-  #     - TZ=America/Vancouver
+  jellyfin:
+    image: jellyfin/jellyfin:latest
+    container_name: jellyfin
+    ports:
+      - 8096:8096
+    restart: unless-stopped
+    volumes:
+      # Config and cache on host
+      - ~/.dotfiles/docker_config_files/jellyfin/config:/config
+      - ~/.dotfiles/docker_config_files/jellyfin/cache:/cache
+      # Media libraries (add/change as needed)
+      - /Volumes/5TB/Movies:/media/movies
+      - "/Volumes/5TB/TV Shows:/media/tv"
+    environment:
+      - TZ=America/Vancouver
 
   plextraktsync:
     image: ghcr.io/taxel/plextraktsync:0.28.17

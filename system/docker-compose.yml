@@ -89,6 +89,19 @@ services:
       HERMES_HOME: /opt/data
       TZ: America/Vancouver
 
+  # Home Assistant. UI: http://localhost:8123 (onboarding on first run).
+  # Host networking (works under OrbStack) so LAN device discovery and
+  # integrations can reach devices directly.
+  homeassistant:
+    image: ghcr.io/home-assistant/home-assistant:stable
+    container_name: homeassistant
+    network_mode: host
+    volumes:
+      - ~/.dotfiles/docker_config_files/homeassistant:/config
+    environment:
+      TZ: America/Vancouver
+    restart: unless-stopped
+
   surfshark:
     image: haugene/transmission-openvpn
     container_name: surfshark

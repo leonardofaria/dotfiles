@@ -132,3 +132,22 @@ services:
   #   restart: always
   #   volumes:
   #     - /var/run/docker.sock:/var/run/docker.sock
+
+  # Postgres for strata emails. Port 5434, reachable from the LAN.
+  strataemails-db:
+    image: postgres:16-alpine
+    container_name: strataemails-db
+    restart: unless-stopped
+    env_file: ../docker_config_files/strataemails/postgres.env
+    ports:
+      - "5434:5432"
+    volumes:
+      - strataemails_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U strataemails -d strataemails"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+volumes:
+  strataemails_pgdata:

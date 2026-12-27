@@ -133,6 +133,44 @@ services:
   #   volumes:
   #     - /var/run/docker.sock:/var/run/docker.sock
 
+  # Linkwarden (private bookmarks). Start only these services when adding it.
+  # Local-only on port 3100 until the first owner account is created.
+  linkwarden-db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    env_file: ../docker_config_files/linkwarden/postgres.env
+    volumes:
+      - linkwarden_pgdata:/var/lib/postgresql/data
+    networks: [linkwarden_net]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U linkwarden -d linkwarden"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  linkwarden-search:
+    image: getmeili/meilisearch:v1.13.3
+    restart: unless-stopped
+    env_file: ../docker_config_files/linkwarden/search.env
+    volumes:
+      - linkwarden_searchdata:/meili_data
+    networks: [linkwarden_net]
+
+  linkwarden:
+    image: ghcr.io/linkwarden/linkwarden:v2.18.0
+    restart: unless-stopped
+    env_file: ../docker_config_files/linkwarden/app.env
+    ports:
+      - "127.0.0.1:3100:3000"
+    volumes:
+      - linkwarden_data:/data/data
+    networks: [linkwarden_net]
+    depends_on:
+      linkwarden-db:
+        condition: service_healthy
+      linkwarden-search:
+        condition: service_started
+
   # Postgres for strata emails. Port 5434, reachable from the LAN.
   strataemails-db:
     image: postgres:16-alpine
@@ -150,4 +188,10 @@ services:
       retries: 12
 
 volumes:
+  linkwarden_pgdata:
+  linkwarden_searchdata:
+  linkwarden_data:
   strataemails_pgdata:
+
+networks:
+  linkwarden_net:

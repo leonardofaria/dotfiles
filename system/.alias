@@ -19,3 +19,6 @@ export HSTR_CONFIG=hicolor        # get more colors
 bindkey -s "\C-r" "\eqhstr\n"     # bind hstr to Ctrl-r (for Vi mode check doc)
 
 export LOCAL_IP=$(ifconfig en0 | grep "inet " | grep -Fv 127.0.0.1 | awk '{print $2}')
+
+# Disable oh-my-zsh update prompt
+export DISABLE_UPDATE_PROMPT=true

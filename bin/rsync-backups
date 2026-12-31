@@ -1,0 +1,468 @@
+#!/usr/bin/env python3
+"""File-level backups of already populated local and mounted network destinations."""
+import argparse
+import datetime as dt
+import fcntl
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import shutil
+import shlex
+import smtplib
+import ssl
+import subprocess
+import sys
+import time
+import stat
+import getpass
+from email.message import EmailMessage
+from email.utils import formataddr
+from urllib.parse import unquote
+
+REPO = Path(__file__).resolve().parents[1]
+SMTP_ENV = REPO / "system" / ".env"
+SMTP_PRIVATE = REPO / "system" / ".custom"
+STATE = Path.home() / "Library" / "Application Support" / "rsync-backups"
+CONFIG = STATE / "jobs.json"
+LOCAL = STATE / "config.json"
+RSYNC = "/usr/local/bin/rsync"
+LABEL = "net.leonardofaria.rsync-backups."
+
+class UnsafeVolume(RuntimeError):
+    pass
+
+def read_json(path):
+    with Path(path).open() as f:
+        return json.load(f)
+
+def read_private_json(path):
+    path = Path(path)
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise RuntimeError("Backup configuration must be a regular owner-only file (chmod 600).")
+    return read_json(path)
+
+def mounts():
+    result = subprocess.run(["/sbin/mount"], capture_output=True, text=True, check=True, timeout=20)
+    return parse_mounts(result.stdout)
+
+def parse_mounts(output):
+    entries = {}
+    for line in output.splitlines():
+        match = re.match(r"^(.+) on (.+) \(([^, )]+)(?:,.*)?\)$", line)
+        if match:
+            source, mountpoint, fs = match.groups()
+            entries[mountpoint] = (source, fs)
+    return entries
+
+def network_matches(source, filesystem, rule):
+    if filesystem != rule["filesystem"]:
+        return False
+    # Exact enrolled mount source is supported for AFP implementations that
+    # don't expose server and share in the usual mount-table representation.
+    if rule.get("mount_source"):
+        return source == rule["mount_source"]
+    decoded = unquote(source)
+    if "@" not in decoded:
+        return False
+    server_share = decoded.rsplit("@", 1)[1]
+    if "/" not in server_share:
+        return False
+    host, share = server_share.split("/", 1)
+    host = host.rstrip(".").casefold()
+    return host in {h.rstrip(".").casefold() for h in rule["hosts"]} and share.rstrip("/") == rule["share"]
+
+def disk_uuid(path):
+    p = subprocess.run(["/usr/sbin/diskutil", "info", "-plist", str(path)],
+                       check=True, capture_output=True, timeout=20)
+    return plistlib.loads(p.stdout).get("VolumeUUID")
+
+def checked_volume(path, rule, table):
+    path = Path(path)
+    if str(path) not in table or not path.is_dir() or path.is_symlink():
+        raise UnsafeVolume(f"{path} is not mounted at its expected mount point.")
+    source, fs = table[str(path)]
+    if rule.get("uuid"):
+        if not source.startswith("/dev/") or disk_uuid(path) != rule["uuid"]:
+            raise UnsafeVolume(f"{path} is mounted but its volume identity does not match.")
+    elif not network_matches(source, fs, rule):
+        raise UnsafeVolume(f"{path} is mounted but its network identity does not match.")
+    return path, fs
+
+def checked_folder(volume, name):
+    if not name or Path(name).name != name or name in {".", ".."}:
+        raise UnsafeVolume("The job must name one existing folder under the mounted volume.")
+    folder = volume / name
+    if not folder.is_dir() or folder.is_symlink() or folder.resolve() != folder:
+        raise UnsafeVolume(f"{folder} is missing or is not a real directory.")
+    if folder.stat().st_dev != volume.stat().st_dev:
+        raise UnsafeVolume(f"{folder} is on a different filesystem.")
+    return folder
+
+def preflight(job, cfg, local):
+    table = mounts()
+    srcvol, srcfs = checked_volume(cfg["volumes"][job["source"]], local["volumes"][job["source"]], table)
+    dstvol, dstfs = checked_volume(cfg["volumes"][job["destination"]], local["volumes"][job["destination"]], table)
+    src = checked_folder(srcvol, job["folder"])
+    dst = checked_folder(dstvol, job["folder"])
+    if src.samefile(dst) or srcvol.stat().st_dev == dstvol.stat().st_dev:
+        raise UnsafeVolume("Source and destination are the same filesystem.")
+    if not any(src.iterdir()):
+        raise UnsafeVolume(f"{src} is empty; refusing to copy.")
+    return src, dst, srcfs, dstfs
+
+REMOTE_GUARD = "import json,os,pathlib,plistlib,shutil,subprocess,sys\nroot,uuid,folder,binary,mode=sys.argv[1:6]\np=pathlib.Path(root); target=p/folder\nif (not p.is_dir() or p.is_symlink() or p.resolve()!=p or not os.path.ismount(p)\n    or pathlib.Path(folder).name!=folder or folder in (\".\",\"..\") or not target.is_dir()\n    or target.is_symlink() or target.resolve()!=target or target.stat().st_dev!=p.stat().st_dev):\n    sys.exit(\"Backup volume/folder missing or unsafe\")\ninfo=plistlib.loads(subprocess.check_output([\"/usr/sbin/diskutil\",\"info\",\"-plist\",root],timeout=15))\nif info.get(\"VolumeUUID\")!=uuid:\n    sys.exit(\"Backup volume UUID mismatch\")\nif not pathlib.Path(binary).is_file():\n    sys.exit(\"Remote rsync missing\")\nif mode==\"check\":\n    total,used,available=shutil.disk_usage(target)\n    print(json.dumps({\"total\":total,\"used\":used,\"free\":available,\"fs\":info.get(\"FilesystemType\",\"native\")}))\nelif mode==\"run\":\n    if len(sys.argv)<8 or sys.argv[6]!=\"--server\" or sys.argv[-1]!=\"./\":\n        sys.exit(\"Unexpected rsync server invocation\")\n    os.chdir(target)\n    if pathlib.Path.cwd()!=target or os.stat(\".\").st_dev!=p.stat().st_dev:\n        sys.exit(\"Remote working directory mismatch\")\n    os.execv(binary,[binary]+sys.argv[6:])\nelse:\n    sys.exit(\"Unknown mode\")\n"
+SSH = ["/usr/bin/ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+       "-oConnectTimeout=10", "-oServerAliveInterval=30", "-oServerAliveCountMax=3"]
+
+def remote_target(job, cfg, local):
+    rule = local["volumes"][job["destination"]].get("ssh")
+    if not rule:
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+@[A-Za-z0-9.-]+", rule["host"]):
+        raise UnsafeVolume("Invalid SSH backup host.")
+    root = cfg["volumes"][job["destination"]]
+    return (rule, root, job["folder"])
+
+def guard_command(remote, mode):
+    rule, root, folder = remote
+    return shlex.join(["/usr/bin/python3", "-c", REMOTE_GUARD, root, rule["uuid"], folder,
+                       rule["binary"], mode])
+
+def remote_check(remote):
+    rule, _, _ = remote
+    p = subprocess.run(SSH + [rule["host"], guard_command(remote, "check")],
+                       check=True, capture_output=True, text=True, timeout=45)
+    return json.loads(p.stdout)
+
+def remote_preflight(job, cfg, local, remote):
+    srcvol, srcfs = checked_volume(cfg["volumes"][job["source"]], local["volumes"][job["source"]], mounts())
+    src = checked_folder(srcvol, job["folder"])
+    if not any(src.iterdir()):
+        raise UnsafeVolume(f"{src} is empty; refusing to copy.")
+    data = remote_check(remote)
+    return src, srcfs, data
+
+def remote_volume_data(remote, data):
+    rule, root, _ = remote
+    return (f"Mount point: {root}\nHost: {rule['host'].split('@', 1)[1]} (SSH)\n"
+            f"Filesystem: {data['fs']}\nCapacity: {fmt(data['total'])}\n"
+            f"Used: {fmt(data['used'])}\nAvailable: {fmt(data['free'])}\n"
+            "Security metadata: destination policy (ACL/owner/group/mode not cloned)")
+
+
+def command(src, cfg, apply, network=False, remote=None):
+    args = [RSYNC, "-aHx", "--xattrs", "--stats", "--itemize-changes",
+            "--timeout=300", "--partial-dir=.rsync-partial"]
+    if network or remote:
+        # The mounted share has its own effective security policy. Mac rsync
+        # cannot pack some source UUID ACL entries across this SMB mount.
+        args.extend(["--no-perms", "--no-owner", "--no-group"])
+    else:
+        args.append("--acls")
+    for exclude in cfg["excludes"]:
+        args.append("--exclude=" + exclude)
+    if apply:
+        # Stream transfer totals, rate, ETA and remaining file checks into the run log.
+        args.extend(["--info=progress2", "--outbuf=L"])
+    else:
+        args.append("--dry-run")
+    # No --delete, --inplace, or --remove-source-files. Existing destination
+    # files remain readable ordinary files; unchanged files are skipped.
+    if remote:
+        args.extend(["-e", shlex.join(SSH), "--rsync-path=" + guard_command(remote, "run")])
+        return args + ["--", str(src) + "/", remote[0]["host"] + ":./"]
+    return args + ["--", str(src) + "/", "./"]
+
+def sizes(volume):
+    total, used, free = shutil.disk_usage(volume)
+    return f"Capacity: {fmt(total)}\nUsed: {fmt(used)}\nAvailable: {fmt(free)}"
+
+def fmt(n):
+    if n == 0:
+        return "0 B"
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1000 or unit == "TB":
+            return f"{n:.2f} {unit}" if unit != "B" else f"{n:.0f} B"
+        n /= 1000
+
+def stats(path):
+    result = {}
+    keys = ("Number of regular files transferred", "Number of files transferred",
+            "Total file size", "Total transferred file size", "Total bytes sent")
+    with path.open(errors="replace") as f:
+        for line in f:
+            for key in keys:
+                match = re.match(re.escape(key) + r":\s*([\d,]+)", line)
+                if match:
+                    result[key] = int(match.group(1).replace(",", ""))
+    return result
+
+def rsync_failure_details(log, returncode):
+    """Summarize distinct diagnostics without mailing the entire file listing."""
+    read_errors = {}
+    other = {}
+    with log.open(errors="replace") as f:
+        for line in f:
+            line = line.strip()
+            match = re.match(r"^rsync: (?:\[[^\]]+\] )?read errors mapping (.+): (.+)$", line)
+            if match:
+                path, reason = match.groups()
+                read_errors.setdefault(reason, set()).add(path)
+            elif line.startswith(("rsync:", "rsync error:", "ssh:", "Connection closed", "Connection reset", "Permission denied")):
+                if line.startswith("rsync error:") and "(see previous errors)" in line:
+                    continue
+                other[line] = None
+    lines = [f"rsync exited with status {returncode}."]
+    if read_errors or other:
+        lines.append("Failure reasons:")
+    for reason, paths in read_errors.items():
+        lines.append(f"- Could not read {len(paths)} distinct source file(s): {reason}")
+        if "Resource temporarily unavailable" in reason:
+            lines.append("  Check whether these files are cloud-only placeholders or otherwise unavailable locally.")
+        for path in sorted(paths)[:20]:
+            lines.append(f"  • {path[:400]}")
+        if len(paths) > 20:
+            lines.append(f"  … {len(paths) - 20} more; see the full log.")
+    for message in list(other)[:20]:
+        lines.append(f"- {message[:500]}")
+    if len(other) > 20:
+        lines.append(f"… {len(other) - 20} additional distinct diagnostics in the full log.")
+    if not read_errors and not other:
+        lines.append("No specific rsync diagnostic was captured; check the local log.")
+    return "\n".join(lines)
+
+
+def report(job, cfg, began, elapsed, apply, status, details, result, volume_data, log):
+    source = Path(cfg["volumes"][job["source"]]) / job["folder"]
+    dest = Path(cfg["volumes"][job["destination"]]) / job["folder"]
+    tag = "✅" if status == "success" else "⚠️"
+    outcome = "Backup Finished Successfully" if status == "success" else "Backup Failed"
+    if not apply:
+        outcome = "Dry Run Completed" if status == "success" else "Dry Run Blocked"
+    subject = f"{tag} {job['name']}: {outcome}"
+    get = lambda k: fmt(result[k]) if k in result else "Unavailable"
+    file_count = result.get("Number of regular files transferred", result.get("Number of files transferred", "Unavailable"))
+    body = f"{details}\n\n" if details else ""
+    bytes_label = "Data copied" if apply and status == "success" else "Reported transfer bytes (may include failed attempts)" if apply else "Data that would be copied"
+    files_label = "Files copied" if apply and status == "success" else "Reported file transfers (may include failed attempts)" if apply else "Files that would be copied"
+    body += (f"Source: {source}\n{volume_data.get('source', 'Mount not verified')}\n\n"
+             f"Destination: {dest}\n{volume_data.get('destination', 'Mount not verified')}\n\n"
+             f"Start time: {began:%Y-%m-%d %H:%M:%S %Z}\nElapsed time: {elapsed:.1f}s\n"
+             f"{bytes_label}: {get('Total transferred file size')}\n"
+             f"Total data in file set: {get('Total file size')}\n"
+             f"{files_label}: {file_count}\n"
+             f"Log: {log.name}\n")
+    return subject, body
+
+SMTP_KEYS = {"BACKUP_SMTP_HOST", "BACKUP_SMTP_PORT", "BACKUP_SMTP_NAME",
+             "BACKUP_SMTP_USERNAME", "BACKUP_SMTP_SENDER", "BACKUP_SMTP_RECIPIENT",
+             "BACKUP_SMTP_PASSWORD"}
+PUBLIC_SMTP_KEYS = {"BACKUP_SMTP_HOST", "BACKUP_SMTP_PORT", "BACKUP_SMTP_NAME"}
+
+
+def smtp_env(path, allowed):
+    """Read only backup SMTP assignments; never execute sourced shell code."""
+    values = {}
+    for line in path.read_text().splitlines():
+        match = re.match(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$", line)
+        if not match or match[1] not in allowed:
+            continue
+        tokens = shlex.split(match[2], comments=True)
+        if len(tokens) > 1:
+            raise ValueError(f"Invalid quoted value for {match[1]}.")
+        if match[1] in values:
+            raise ValueError(f"Duplicate SMTP setting: {match[1]}.")
+        values[match[1]] = tokens[0] if tokens else ""
+    return values
+
+
+def private_smtp_env(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise RuntimeError("SMTP private env must be a regular owner-only file (chmod 600).")
+    return smtp_env(path, SMTP_KEYS)
+
+
+def smtp_settings(public_path=SMTP_ENV, private_path=SMTP_PRIVATE):
+    values = smtp_env(public_path, PUBLIC_SMTP_KEYS) if public_path.exists() else {}
+    values.update(private_smtp_env(private_path))
+    if any(not values.get(key) for key in SMTP_KEYS):
+        raise RuntimeError("SMTP settings incomplete; configure system/.custom.")
+    settings = {key.removeprefix("BACKUP_SMTP_").lower(): value for key, value in values.items()}
+    settings["port"] = int(settings["port"])
+    return settings
+
+
+def set_smtp_password(path=SMTP_PRIVATE):
+    private_smtp_env(path)
+    password = getpass.getpass("SMTP password (input hidden): ")
+    if not password or "\n" in password or "\r" in password:
+        raise ValueError("Enter a nonempty single-line SMTP password.")
+    line = f"export BACKUP_SMTP_PASSWORD={shlex.quote(password)}\n"
+    # Preserve all unrelated settings/comments in the existing .custom file.
+    original = path.read_text()
+    pattern = r"(?m)^[ \t]*(?:export[ \t]+)?BACKUP_SMTP_PASSWORD[ \t]*=.*(?:\n|$)"
+    updated, count = re.subn(pattern, lambda _: line, original)
+    if not count:
+        updated = original.rstrip("\n") + "\n" + line
+    # A same-directory temporary file avoids destroying a valid config on failure.
+    import tempfile
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".smtp-")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(updated)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def send_email(settings, subject, body):
+    settings = smtp_settings()
+    password = settings["password"]
+    message = EmailMessage()
+    message["Subject"] = subject
+    message["From"] = formataddr((settings["name"], settings["sender"]))
+    message["To"] = settings["recipient"]
+    message.set_content(body)
+    with smtplib.SMTP_SSL(settings["host"], settings["port"], timeout=30,
+                          context=ssl.create_default_context()) as smtp:
+        smtp.login(settings["username"], password)
+        smtp.send_message(message)
+
+def run_job(job, cfg, local, apply=False, email=False, state=STATE):
+    state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    logs = state / "logs"
+    logs.mkdir(exist_ok=True, mode=0o700)
+    began = dt.datetime.now().astimezone()
+    log = logs / f"{began:%Y%m%dT%H%M%S}-{job['id']}-{os.getpid()}.log"
+    status, details, volume_data, result = "failed", "", {}, {}
+    started = time.monotonic()
+    with (state / "backup.lock").open("a") as lock:
+        # All jobs serialize, including simultaneous noon jobs.
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            remote = remote_target(job, cfg, local)
+            if remote:
+                src, srcfs, remote_data = remote_preflight(job, cfg, local, remote)
+                dst = None
+                network = True
+                volume_data["destination"] = remote_volume_data(remote, remote_data)
+            else:
+                src, dst, srcfs, dstfs = preflight(job, cfg, local)
+                network = dstfs in {"smbfs", "afpfs"}
+                volume_data["destination"] = f"Mount point: {dst.parent}\nFilesystem: {dstfs}\n{sizes(dst)}" + ("\nSecurity metadata: destination share policy (ACL/owner/group/mode not cloned)" if network else "")
+            volume_data["source"] = f"Mount point: {src.parent}\nFilesystem: {srcfs}\n{sizes(src)}"
+            with log.open("w", encoding="utf-8") as output:
+                output.write(f"Started {began.isoformat()}; {'LIVE' if apply else 'DRY RUN'}\n")
+                output.flush()
+                # Pin local destination as cwd; the remote guard pins the
+                # verified UUID's folder before starting the receiving rsync.
+                p = subprocess.run(command(src, cfg, apply, network=network, remote=remote), cwd=dst, stdout=output, stderr=subprocess.STDOUT)
+            result = stats(log)
+            if p.returncode:
+                details = rsync_failure_details(log, p.returncode)
+            else:
+                if remote:
+                    _, _, remote_data = remote_preflight(job, cfg, local, remote)
+                    volume_data["destination"] = remote_volume_data(remote, remote_data)
+                else:
+                    preflight(job, cfg, local)
+                    volume_data["destination"] = f"Mount point: {dst.parent}\nFilesystem: {dstfs}\n{sizes(dst)}" + ("\nSecurity metadata: destination share policy (ACL/owner/group/mode not cloned)" if network else "")
+                status = "success"
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError, UnsafeVolume) as exc:
+            if isinstance(exc, UnsafeVolume):
+                details = str(exc)
+            elif isinstance(exc, OSError) and exc.strerror:
+                details = f"Preflight or copy failed: {exc.strerror} (errno {exc.errno})."
+            elif isinstance(exc, subprocess.TimeoutExpired):
+                details = f"Preflight or copy timed out after {exc.timeout} seconds."
+            elif isinstance(exc, subprocess.CalledProcessError):
+                details = f"Preflight or copy command exited with status {exc.returncode}."
+            else:
+                details = f"Preflight or copy failed: {type(exc).__name__}."
+            with log.open("a") as output:
+                output.write(details + "\n")
+    subject, body = report(job, cfg, began, time.monotonic() - started, apply, status, details, result, volume_data, log)
+    print(subject + "\n" + body)
+    with log.open("a") as f:
+        f.write("\n" + subject + "\n" + body)
+    if email:
+        try:
+            send_email(local.get("smtp", {}), subject, body)
+            with log.open("a") as f:
+                f.write("Notification sent: accepted by SMTP server\n")
+        except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError, smtplib.SMTPException) as exc:
+            # Do not print SMTP responses or credentials.
+            with log.open("a") as f:
+                f.write(f"Notification failed: {type(exc).__name__}\n")
+            print("Notification failed; see local log (backup status above).", file=sys.stderr)
+            return 2
+    return 0 if status == "success" else 1
+
+def agents(cfg, output, script=Path(__file__).resolve()):
+    output.mkdir(parents=True, exist_ok=True)
+    for job in cfg["jobs"]:
+        label = LABEL + job["id"]
+        plist = {"Label": label,
+                 "ProgramArguments": ["/usr/bin/caffeinate", "-i", "/usr/bin/python3", str(script), job["id"], "--apply", "--email"],
+                 "StartCalendarInterval": [{"Weekday": d, "Hour": job["hour"], "Minute": job["minute"]} for d in job["weekdays"]]}
+        path = output / (label + ".plist")
+        with path.open("wb") as f:
+            plistlib.dump(plist, f)
+        print(path)
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("job", nargs="?", help="Job ID, or all")
+    parser.add_argument("--apply", action="store_true", help="Copy changes; default is dry-run")
+    parser.add_argument("--email", action="store_true", help="Send one email after each job")
+    parser.add_argument("--list", action="store_true")
+    parser.add_argument("--set-smtp-password", action="store_true", help="Store SMTP password in the private env (hidden input)")
+    parser.add_argument("--test-email", action="store_true", help="Send a test notification without running a backup")
+    parser.add_argument("--generate-launchagents", type=Path, metavar="DIRECTORY")
+    args = parser.parse_args()
+    os.umask(0o077)
+    if args.set_smtp_password or args.test_email:
+        if args.job or args.apply or args.email or args.list or args.generate_launchagents or (args.set_smtp_password and args.test_email):
+            parser.error("Use --set-smtp-password or --test-email alone.")
+        try:
+            if args.set_smtp_password:
+                set_smtp_password()
+                print("SMTP password saved locally (not in Git).")
+            else:
+                send_email({}, "Backup email test", "Backup notification SMTP test. No backup files were changed.")
+                print("Test email accepted by SMTP server.")
+            return 0
+        except (OSError, RuntimeError, ValueError, smtplib.SMTPException) as exc:
+            print(f"SMTP operation failed: {type(exc).__name__}. Check the private settings and password.", file=sys.stderr)
+            return 2
+    try:
+        cfg = read_private_json(CONFIG)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"Cannot load private jobs configuration ({type(exc).__name__}). See system/rsync-backups.md.", file=sys.stderr)
+        return 2
+    if args.list:
+        for job in cfg["jobs"]:
+            print(job["id"], job["name"], job["weekdays"], f"{job['hour']:02}:{job['minute']:02}")
+        return 0
+    if args.generate_launchagents:
+        agents(cfg, args.generate_launchagents)
+        return 0
+    jobs = [j for j in cfg["jobs"] if args.job in (j["id"], "all")]
+    if not jobs:
+        parser.error("Specify a job ID or --list.")
+    if args.apply and not args.email:
+        parser.error("Live runs require --email so backup results are reported.")
+    try:
+        local = read_private_json(LOCAL)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"Cannot load private volume identities ({type(exc).__name__}). See system/rsync-backups.md.", file=sys.stderr)
+        return 2
+    return max(run_job(job, cfg, local, apply=args.apply, email=args.email) for job in jobs)
+
+if __name__ == "__main__":
+    sys.exit(main())

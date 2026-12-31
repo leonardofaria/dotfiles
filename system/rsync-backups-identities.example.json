@@ -1,0 +1,25 @@
+{
+  "volumes": {
+    "source": {
+      "uuid": "REPLACE_WITH_SOURCE_VOLUME_UUID"
+    },
+    "local-backup": {
+      "uuid": "REPLACE_WITH_LOCAL_BACKUP_VOLUME_UUID"
+    },
+    "network-backup": {
+      "filesystem": "smbfs",
+      "hosts": [
+        "backup-host.example.test"
+      ],
+      "share": "NetworkBackup"
+    },
+    "ssh-backup": {
+      "ssh": {
+        "host": "backup-user@remote-host.example.test",
+        "uuid": "REPLACE_WITH_REMOTE_BACKUP_VOLUME_UUID",
+        "binary": "/usr/local/bin/rsync"
+      }
+    }
+  },
+  "smtp": {}
+}

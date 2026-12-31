@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "volumes": {
+    "source": "/Volumes/Source",
+    "local-backup": "/Volumes/LocalBackup",
+    "network-backup": "/Volumes/NetworkBackup",
+    "ssh-backup": "/Volumes/RemoteBackup"
+  },
+  "excludes": [
+    ".Trashes",
+    ".Trash"
+  ],
+  "jobs": [
+    {
+      "id": "local-documents",
+      "name": "Local Documents backup",
+      "source": "source",
+      "destination": "local-backup",
+      "folder": "Documents",
+      "weekdays": [
+        2,
+        6
+      ],
+      "hour": 9,
+      "minute": 30
+    },
+    {
+      "id": "network-photos",
+      "name": "Network Photos backup",
+      "source": "source",
+      "destination": "network-backup",
+      "folder": "Photos",
+      "weekdays": [
+        1,
+        4
+      ],
+      "hour": 18,
+      "minute": 15
+    },
+    {
+      "id": "ssh-archive",
+      "name": "SSH Archive backup",
+      "source": "source",
+      "destination": "ssh-backup",
+      "folder": "Archive",
+      "weekdays": [
+        0
+      ],
+      "hour": 10,
+      "minute": 0
+    }
+  ]
+}

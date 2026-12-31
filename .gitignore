@@ -5,3 +5,8 @@ plextraktsync_config/
 docker_config_files
 __pycache__/
 *.pyc
+
+# Local backup SMTP credentials
+/system/.smtp-*
+/system/.custom.bak-*
+/system/rsync-backups.json
